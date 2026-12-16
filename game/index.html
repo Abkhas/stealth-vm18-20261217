@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>THREE SECONDS LATE — wardens hunt your echo</title>
+<style>
+ body{margin:0;background:#f7e8c8;font-family:Georgia,serif;color:#33240f;
+  display:flex;flex-direction:column;align-items:center}
+ h1{margin:10px 0 2px;font-size:30px;letter-spacing:2px}
+ p{margin:2px 0 8px;font-size:16px}
+ canvas{background:#fdf3d8;border:4px solid #33240f;border-radius:8px}
+ #hud{width:960px;display:flex;gap:14px;font-size:15px;margin:8px 0}
+ .chip{background:#fff8e6;border:2px solid #33240f;border-radius:6px;padding:4px 10px}
+</style></head><body>
+<h1>THREE SECONDS LATE</h1>
+<p>Your footsteps echo <b>3 seconds late</b>. Wardens hunt the echo, not you. Be gone when it speaks.</p>
+<canvas id="cv" width="960" height="600"></canvas>
+<div id="hud"></div>
+<p>WASD/arrows move · Shift sprint (echo at 2s, loud) · C crouch (silent, slow) ·
+1 pebble $18 · 2 muffle $26 · 3 chime $34 · 4 dust veil $41 · 5 sandals $52 ·
+E take bell / exit · G yard grid · R restart yard</p>
+<script src="campaign.js"></script>
+<script>
+'use strict';
+const G = window.THREE_SECONDS_LATE, cv = document.getElementById('cv');
+const ctx = cv.getContext('2d'), hud = document.getElementById('hud');
+const W = 960, H = 600;
+let yardIdx = 6, purse = G.COVER.purse, stars = 0, screen = 'play';
+let player, wardens, cover, echoes, rings, keys = {}, msg = '', msgT = 0;
+let detection = 0, peak = 0, nearMisses = 0, echoesHeard = 0, seen = false;
+let bellTaken = false, muffleT = 0, veilT = 0, sandalT = 0, squeakArmed = false;
+let stepT = 0, last = performance.now(), debrief = null, gridSel = 6;
+const done = new Set();
+
+function rng(seed) { let s = seed * 2654435761 >>> 0;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+
+function loadYard(i) {
+  yardIdx = i; const yard = G.YARDS[i], r = rng(i + 11);
+  cover = [];
+  const kinds = ['hedge', 'column', 'crate', 'fountain', 'alcove'];
+  for (let c = 0; c < 9 + yard.hides; c++) {
+    const w = 54 + r() * 90, h = 34 + r() * 60;
+    cover.push({ x: 90 + r() * (W - 260), y: 70 + r() * (H - 170), w, h,
+      kind: kinds[c % kinds.length] });
+  }
+  player = { x: 56, y: H / 2, r: 17, face: 0 };
+  wardens = yard.kinds.map((kind, w) => {
+    const k = G.KINDS.find(x => x.id === kind);
+    const x = 300 + (w % 4) * 165 + r() * 40, y = 110 + Math.floor(w / 4) * 300 + r() * 90;
+    return { kind, k, x, y, homeX: x, homeY: y, angle: r() * 6.28, t: r() * 9,
+      state: 'patrol', tx: x, ty: y, search: 0, searchBonus: 0, phase: r() * 6.28 };
+  });
+  echoes = []; rings = []; detection = 0; peak = 0; seen = false;
+  bellTaken = false; muffleT = veilT = sandalT = 0; squeakArmed = false;
+  screen = 'play'; debrief = null;
+  say(yard.name + ' — yard ' + yard.n + '/18 · steal the $' + yard.bell + ' bell, reach EXIT');
+}
+function say(t) { msg = t; msgT = 4; }
+function blocked(x, y, r) {
+  return cover.some(c => x + r > c.x && x - r < c.x + c.w && y + r > c.y && y - r < c.y + c.h);
+}
+function losBlocked(x1, y1, x2, y2) {
+  for (let t = 0.08; t < 0.95; t += 0.04) {
+    const x = x1 + (x2 - x1) * t, y = y1 + (y2 - y1) * t;
+    if (cover.some(c => x > c.x && x < c.x + c.w && y > c.y && y < c.y + c.h)) return true;
+  } return false;
+}
+function dropEcho(x, y, mode, delayOverride) {
+  const e = G.echoFor(mode); if (!e && delayOverride === undefined) return;
+  echoes.push({ x, y, t: delayOverride !== undefined ? delayOverride : e.delay,
+    radius: e ? e.radius : 170, loud: mode === 'sprint' });
+}
+function soundEcho(e) {
+  rings.push({ x: e.x, y: e.y, r: 8, max: e.radius, a: 0.85 });
+  let heard = 0;
+  for (const w of wardens) {
+    const d = Math.hypot(w.x - e.x, w.y - e.y);
+    if (G.heardBy(w.kind, e, d)) {
+      heard++; w.state = 'investigate'; w.tx = e.x; w.ty = e.y;
+      w.search = 100; w.searchBonus = w.kind === 'captain' ? 4 : 0;
+    }
+  }
+  if (heard) { echoesHeard++; say('ECHO! ' + heard + ' warden(s) hunt where you WERE'); }
+}
+function buy(tool) {
+  if (purse < tool.price) { say('Purse $' + purse + ' cannot pay $' + tool.price); return; }
+  purse -= tool.price;
+  if (tool.id === 'pebble') {
+    const x = player.x + Math.cos(player.face) * 230, y = player.y + Math.sin(player.face) * 230;
+    dropEcho(Math.max(30, Math.min(W - 30, x)), Math.max(30, Math.min(H - 30, y)), 'walk', 0.4);
+    wardens.forEach(w => w.searchBonus += 2); say('Pebble: an echo sounds THERE');
+  } else if (tool.id === 'muffle') { muffleT = 8; say('Muffle wraps: 8s silent, crouch speed'); }
+  else if (tool.id === 'chime') {
+    for (let i = 0; i < 3; i++) dropEcho(player.x + 160, player.y - 120 + i * 90, 'walk', 0.5 + i);
+    say('Wind chime rings three echoes'); }
+  else if (tool.id === 'veil') { veilT = 2; dropEcho(player.x, player.y, 'walk', 1);
+    say('Dust veil breaks the cone — glitter echoes at 1s'); }
+  else if (tool.id === 'sandals') { sandalT = 5; squeakArmed = true;
+    say('Borrowed sandals: 5s silent sprint, then a squeak'); }
+}
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (screen === 'grid') {
+    if (e.key === 'ArrowRight') gridSel = Math.min(17, gridSel + 1);
+    if (e.key === 'ArrowLeft') gridSel = Math.max(0, gridSel - 1);
+    if (e.key === 'Enter') loadYard(gridSel);
+    if (e.key.toLowerCase() === 'g') screen = 'play';
+    return;
+  }
+  const tool = G.TOOLS.find(t => t.key === e.key);
+  if (tool && screen === 'play') buy(tool);
+  if (e.key.toLowerCase() === 'g') screen = 'grid';
+  if (e.key.toLowerCase() === 'r') loadYard(yardIdx);
+  if (e.key.toLowerCase() === 'e' && screen === 'play') interact();
+  if (e.key === 'Enter' && screen === 'debrief') loadYard(Math.min(17, yardIdx + 1));
+});
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+
+function interact() {
+  const yard = G.YARDS[yardIdx];
+  if (!bellTaken && Math.hypot(player.x - (W - 190), player.y - 92) < 52) {
+    bellTaken = true; say('Bell taken: $' + yard.bell + ' — now reach EXIT');
+  } else if (player.x > W - 92 && Math.abs(player.y - H / 2) < 74) {
+    if (!bellTaken) { say('EXIT is shut: steal the $' + yard.bell + ' bell first'); return; }
+    const never = !seen && peak < G.ECHO.nearMissAt;
+    const got = 1 + (never ? 1 : 0) + (peak < 40 ? 1 : 0);
+    stars += got; purse += 38; done.add(yardIdx);
+    debrief = { never, got, peak: Math.round(peak), nearMisses, echoesHeard };
+    screen = 'debrief';
+  }
+}
+function caught() {
+  const yard = G.YARDS[yardIdx];
+  debrief = { caught: true, bell: yard.bell, peak: 100, nearMisses, echoesHeard };
+  screen = 'debrief'; say('Caught — the $' + yard.bell + ' bell stays with the wardens');
+}
+function update(dt) {
+  if (screen !== 'play') return;
+  msgT -= dt; muffleT -= dt; veilT -= dt;
+  if (sandalT > 0) { sandalT -= dt;
+    if (sandalT <= 0 && squeakArmed) { squeakArmed = false;
+      dropEcho(player.x, player.y, 'sprint', 0.2); say('SQUEAK! One loud echo'); } }
+  const crouch = keys['c'] || muffleT > 0;
+  const sprint = (keys['shift'] || sandalT > 0) && !crouch;
+  const speed = crouch ? 72 : sprint ? 235 : 148;
+  let dx = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0);
+  let dy = (keys['s'] || keys['arrowdown'] ? 1 : 0) - (keys['w'] || keys['arrowup'] ? 1 : 0);
+  if (dx || dy) {
+    const m = Math.hypot(dx, dy); dx /= m; dy /= m; player.face = Math.atan2(dy, dx);
+    const nx = Math.max(24, Math.min(W - 24, player.x + dx * speed * dt));
+    const ny = Math.max(24, Math.min(H - 24, player.y + dy * speed * dt));
+    if (!blocked(nx, player.y, player.r)) player.x = nx;
+    if (!blocked(player.x, ny, player.r)) player.y = ny;
+    stepT -= dt;
+    if (stepT <= 0) { stepT = sprint ? 0.34 : 0.46;
+      if (sandalT <= 0) dropEcho(player.x, player.y, crouch ? 'crouch' : sprint ? 'sprint' : 'walk'); }
+  }
+  for (const e of echoes) e.t -= dt;
+  echoes.filter(e => e.t <= 0).forEach(soundEcho);
+  echoes = echoes.filter(e => e.t > 0);
+  rings.forEach(r => { r.r += 260 * dt; r.a -= dt * 0.9; });
+  rings = rings.filter(r => r.a > 0);
+  let inCone = false;
+  for (const w of wardens) {
+    w.t += dt;
+    if (w.state === 'patrol') {
+      if (w.kind === 'sweeper') w.angle = w.phase + Math.sin(w.t * 0.8) * 1.1;
+      else {
+        w.angle += Math.sin(w.t * 0.35 + w.phase) * dt * 0.9;
+        const nx = w.x + Math.cos(w.angle) * w.k.speed * dt;
+        const ny = w.y + Math.sin(w.angle) * w.k.speed * dt;
+        if (!blocked(nx, ny, 18) && nx > 40 && nx < W - 40 && ny > 40 && ny < H - 40) { w.x = nx; w.y = ny; }
+        else w.angle += 2.4 * dt;
+      }
+    } else if (w.state === 'investigate') {
+      const d = Math.hypot(w.tx - w.x, w.ty - w.y);
+      w.angle = Math.atan2(w.ty - w.y, w.tx - w.x);
+      if (d > 26) { w.x += Math.cos(w.angle) * w.k.speed * 1.5 * dt;
+        w.y += Math.sin(w.angle) * w.k.speed * 1.5 * dt; }
+      else { w.state = 'search'; w.searchT = 0; }
+    } else if (w.state === 'search') {
+      w.searchT += dt; w.angle += Math.sin(w.t * 2.2) * dt * 2.4;
+      w.search = G.searchAfter(w.searchT, w.searchBonus);
+      if (w.search <= 0) { w.state = 'patrol'; w.searchBonus = 0; }
+    }
+    const d = Math.hypot(player.x - w.x, player.y - w.y);
+    let diff = Math.atan2(player.y - w.y, player.x - w.x) - w.angle;
+    while (diff > Math.PI) diff -= 2 * Math.PI;
+    while (diff < -Math.PI) diff += 2 * Math.PI;
+    if (veilT <= 0 && d < w.k.range && Math.abs(diff) < w.k.cone &&
+        !losBlocked(w.x, w.y, player.x, player.y)) {
+      inCone = true; seen = true;
+      detection += dt * (crouch ? 34 : sprint ? 88 : 58) * (1.25 - d / w.k.range);
+    }
+  }
+  if (!inCone) {
+    if (detection >= G.ECHO.nearMissAt && detection < 100 && peak >= G.ECHO.nearMissAt) {
+      nearMisses++; peak = 0; say('NEAR MISS — the cone slid off you');
+    }
+    detection = Math.max(0, detection - dt * 26);
+  }
+  peak = Math.max(peak, detection);
+  if (detection >= 100) caught();
+}
+function drawWarden(w) {
+  ctx.save(); ctx.translate(w.x, w.y);
+  ctx.fillStyle = w.state === 'search' ? 'rgba(232,80,30,.42)' : 'rgba(245,150,30,.40)';
+  ctx.beginPath(); ctx.moveTo(0, 0);
+  ctx.arc(0, 0, w.k.range, w.angle - w.k.cone, w.angle + w.k.cone);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#c33d12'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.rotate(w.angle);
+  ctx.fillStyle = w.kind === 'captain' ? '#7a1f3d' : '#274b73';
+  ctx.beginPath(); ctx.ellipse(0, 0, 24, 19, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#f2c894'; ctx.beginPath(); ctx.arc(8, 0, 11, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e8b62a'; ctx.fillRect(-4, -15, 22, 8);
+  ctx.restore();
+  ctx.fillStyle = '#33240f'; ctx.font = 'bold 12px Georgia'; ctx.textAlign = 'center';
+  ctx.fillText(w.kind === 'captain' ? 'CAPTAIN SORREL VANE' : w.k.name.toUpperCase(), w.x, w.y + 36);
+  if (w.search > 0) {
+    ctx.fillStyle = '#fff8e6'; ctx.fillRect(w.x - 34, w.y - 44, 68, 10);
+    ctx.fillStyle = '#c33d12'; ctx.fillRect(w.x - 34, w.y - 44, 68 * w.search / 100, 10);
+    ctx.strokeStyle = '#33240f'; ctx.strokeRect(w.x - 34, w.y - 44, 68, 10);
+  }
+}
+function draw() {
+  ctx.fillStyle = '#f3dfae'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(160,120,60,.35)'; ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  const yard = G.YARDS[yardIdx];
+  ctx.fillStyle = '#2e7d4f'; ctx.fillRect(W - 78, H / 2 - 78, 62, 156);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 26px Georgia'; ctx.textAlign = 'center';
+  ctx.fillText('EXIT', W - 47, H / 2 + 8);
+  if (!bellTaken) {
+    ctx.fillStyle = '#e8b62a'; ctx.beginPath(); ctx.arc(W - 190, 92, 30, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#33240f'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = '#33240f'; ctx.font = 'bold 15px Georgia';
+    ctx.fillText('$' + yard.bell + ' BELL', W - 190, 140);
+  }
+  for (const c of cover) {
+    ctx.fillStyle = c.kind === 'hedge' ? '#4d8f3a' : c.kind === 'fountain' ? '#57a7c9'
+      : c.kind === 'column' ? '#e8dcc0' : c.kind === 'alcove' ? '#b08954' : '#a9743c';
+    ctx.fillRect(c.x, c.y, c.w, c.h);
+    ctx.strokeStyle = '#33240f'; ctx.lineWidth = 3; ctx.strokeRect(c.x, c.y, c.w, c.h);
+    ctx.fillStyle = 'rgba(51,36,15,.75)'; ctx.font = 'bold 11px Georgia';
+    ctx.fillText(c.kind.toUpperCase(), c.x + c.w / 2, c.y + c.h / 2 + 4);
+  }
+  for (const e of echoes) {
+    ctx.strokeStyle = '#7a3a8c'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(e.x, e.y, 14 + (3 - Math.min(3, e.t)) * 12, 0, 7); ctx.stroke();
+    ctx.fillStyle = '#7a3a8c'; ctx.font = 'bold 17px Georgia';
+    ctx.fillText(Math.ceil(e.t) + '…', e.x, e.y - 24);
+  }
+  for (const r of rings) {
+    ctx.strokeStyle = 'rgba(122,58,140,' + r.a + ')'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 7); ctx.stroke();
+  }
+  wardens.forEach(drawWarden);
+  ctx.fillStyle = '#0f7a6d'; ctx.beginPath(); ctx.arc(player.x, player.y, 19, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#33240f'; ctx.lineWidth = 3; ctx.stroke();
+  ctx.fillStyle = '#f2c894'; ctx.beginPath(); ctx.arc(player.x, player.y - 4, 10, 0, 7); ctx.fill();
+  ctx.fillStyle = '#33240f'; ctx.font = 'bold 13px Georgia';
+  ctx.fillText(bellTaken ? 'YOU + BELL' : 'YOU', player.x, player.y + 38);
+  ctx.textAlign = 'left'; ctx.font = 'bold 20px Georgia';
+  ctx.fillText('Yard ' + yard.n + '/18 · ' + yard.name, 16, 30);
+  if (msgT > 0) { ctx.font = 'bold 18px Georgia'; ctx.fillText(msg, 16, H - 16); }
+  const searchMax = Math.max(0, ...wardens.map(w => w.search));
+  hud.innerHTML =
+    '<span class="chip">Purse $' + purse + '</span>' +
+    '<span class="chip">Detection ' + Math.round(detection) + '% (near miss at 70%)</span>' +
+    '<span class="chip">Search decay ' + searchMax + '%</span>' +
+    '<span class="chip">Stars ' + stars + '/54</span>' +
+    '<span class="chip">Echoes heard ' + echoesHeard + '</span>' +
+    '<span class="chip">Near misses ' + nearMisses + '</span>';
+  if (screen === 'grid') {
+    ctx.fillStyle = 'rgba(255,248,230,.96)'; ctx.fillRect(70, 60, W - 140, H - 120);
+    ctx.strokeStyle = '#33240f'; ctx.lineWidth = 4; ctx.strokeRect(70, 60, W - 140, H - 120);
+    ctx.fillStyle = '#33240f'; ctx.font = 'bold 28px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('18 CLOISTERS × 3 STARS = 54 STARS', W / 2, 108);
+    G.YARDS.forEach((y, i) => {
+      const x = 120 + (i % 6) * 128, yy = 140 + Math.floor(i / 6) * 118;
+      ctx.fillStyle = i === gridSel ? '#ffd968' : done.has(i) ? '#bfe3b4' : '#fff';
+      ctx.fillRect(x, yy, 112, 100); ctx.strokeRect(x, yy, 112, 100);
+      ctx.fillStyle = '#33240f'; ctx.font = 'bold 17px Georgia';
+      ctx.fillText('YARD ' + y.n, x + 56, yy + 28);
+      ctx.font = '13px Georgia';
+      ctx.fillText(y.wardens + ' wardens', x + 56, yy + 52);
+      ctx.fillText('$' + y.bell + ' bell', x + 56, yy + 72);
+      ctx.fillText(done.has(i) ? '★ earned' : '☆ ☆ ☆', x + 56, yy + 92);
+    });
+    ctx.font = 'bold 16px Georgia';
+    ctx.fillText('Arrows choose · Enter play · G back', W / 2, H - 84);
+  }
+  if (screen === 'debrief' && debrief) {
+    ctx.fillStyle = 'rgba(255,248,230,.97)'; ctx.fillRect(190, 120, W - 380, 340);
+    ctx.strokeStyle = '#33240f'; ctx.lineWidth = 4; ctx.strokeRect(190, 120, W - 380, 340);
+    ctx.fillStyle = '#33240f'; ctx.textAlign = 'center';
+    ctx.font = 'bold 34px Georgia';
+    ctx.fillText(debrief.caught ? 'CAUGHT' : debrief.never ? 'NEVER NOTICED ★★★' : 'YARD CLEARED', W / 2, 185);
+    ctx.font = '20px Georgia';
+    const lines = debrief.caught
+      ? ['The $' + debrief.bell + ' bell stays with Captain Sorrel Vane.',
+         'Your echo told them where you had been. Be gone when it speaks.']
+      : ['Stars earned: ' + debrief.got + ' / 3',
+         'Peak detection: ' + debrief.peak + '% · near misses: ' + debrief.nearMisses,
+         'Echoes heard: ' + debrief.echoesHeard + ' — every one hunted an empty corner.',
+         'Where they thought you were: where you were 3 seconds ago.'];
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, 240 + i * 38));
+    ctx.font = 'bold 17px Georgia';
+    ctx.fillText(debrief.caught ? 'R retry this yard' : 'Enter next yard · G yard grid', W / 2, 420);
+  }
+}
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw(); requestAnimationFrame(frame);
+}
+loadYard(6);
+requestAnimationFrame(frame);
+</script></body></html>
